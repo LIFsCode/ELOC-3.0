@@ -319,25 +319,9 @@ esp_err_t ElocSystem::pm_configure(const void* vconfig) {
     return err;
 }
 
-esp_err_t ElocSystem::pm_check_ForRecording(int sample_rate) {
-    esp_pm_config_esp32_t pm_cfg;
-    if (esp_err_t err = esp_pm_get_configuration(&pm_cfg) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to get PM config with %s", esp_err_to_name(err));
-    }
-    else {
-        // see https://github.com/LIFsCode/ELOC-3.0/issues/30 for details
-        // higher sample rates require a higher APB bus speed which is set to the min CPU clock
-        if ((sample_rate >= 30000) && (pm_cfg.min_freq_mhz < 20)) {
-            ESP_LOGI(TAG, "Samplerate %d Hz > 30 kHz, adjusting power management config", sample_rate);
-            pm_cfg.min_freq_mhz = 20;
-            if (esp_err_t err = this->pm_configure(&pm_cfg) != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to set PM config with %s", esp_err_to_name(err));
-               return err;
-            }
-        }
-    }
-    return ESP_OK;
-}
+/// At and above this sample rate the minimum CPU (= APB) frequency is raised, see pm_configure()
+static const uint32_t PM_HIGH_SAMPLE_RATE_HZ = 30000;
+static const int PM_HIGH_SAMPLE_RATE_MIN_MHZ = 20;
 
 static const char* toString(ElocSystem::PmProfile profile) {
     switch (profile) {
@@ -376,9 +360,8 @@ esp_err_t ElocSystem::pm_configure() {
             cfg.min_freq_mhz = 240;
             break;
         case PmProfile::RECORDING_LOW_POWER:
-            // Scaling 10..80 MHz (RECORDING_ONLY_DFS in project_config.h). Sample rates
-            // >= 30 kHz need a faster APB bus, which follows the min CPU clock:
-            // https://github.com/LIFsCode/ELOC-3.0/issues/30
+            // Scaling 10..80 MHz (RECORDING_ONLY_DFS in project_config.h); 20..80 at >= 30 kHz,
+            // see the sample-rate floor below the switch.
             //
             // History, because the skew is the price: scaling APB makes BOTH software time
             // bases run fast, since esp_pm's on_freq_update() rescales them on every switch,
@@ -394,7 +377,7 @@ esp_err_t ElocSystem::pm_configure() {
 #if !defined(RECORDING_ONLY_DFS)
 #error "RECORDING_ONLY_DFS is defined in include/project_config.h"
 #elif RECORDING_ONLY_DFS
-            cfg.min_freq_mhz = (getMicInfo().MicSampleRate >= 30000) ? 20 : 10;
+            cfg.min_freq_mhz = 10;
 #else
             cfg.min_freq_mhz = 80;
 #endif
@@ -406,6 +389,18 @@ esp_err_t ElocSystem::pm_configure() {
                     cfg.max_freq_mhz, CONFIG_ESP32_DEFAULT_CPU_FREQ_MHZ);
             }
             break;
+    }
+    // Sample rates >= 30 kHz need APB >= 20 MHz in EVERY profile, not only in recording-only mode
+    // (https://github.com/LIFsCode/ELOC-3.0/issues/30). With I2S on the APLL the driver only takes
+    // a no-light-sleep lock, so DFS lets APB, which follows the CPU below 80 MHz, fall to
+    // min_freq_mhz, and at 10 MHz the I2S DMA misses single samples. The 2026 field units at
+    // 44.1 kHz (stored min 10 MHz, APLL on) lost ~8 % of real time this way: their firmware defined
+    // this rule as pm_check_ForRecording() but never called it. CONFIG_DEFAULT matters too: it is
+    // the profile in force while Bluetooth is up and a new profile waits, and a recording started
+    // from the app lost 0.6-2.8 % there until Bluetooth switched off (V1.88 bench, 2026-12-18).
+    if ((getMicInfo().MicSampleRate >= PM_HIGH_SAMPLE_RATE_HZ) &&
+        (cfg.min_freq_mhz < PM_HIGH_SAMPLE_RATE_MIN_MHZ) && (cfg.max_freq_mhz >= PM_HIGH_SAMPLE_RATE_MIN_MHZ)) {
+        cfg.min_freq_mhz = PM_HIGH_SAMPLE_RATE_MIN_MHZ;
     }
     if (getConfig().loraConfig.loraEnable) {
         cfg.min_freq_mhz = cfg.max_freq_mhz;

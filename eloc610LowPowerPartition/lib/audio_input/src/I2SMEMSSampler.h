@@ -70,13 +70,50 @@ class I2SMEMSSampler {
    bool enable_read = true;
 
    /**
-    * Clip-warning throttling. At a wrong I2S clock every single read clips, which
-    * floods the SD card log (and the log writes then starve the wav writer). Collect
-    * the clip count and emit at most one warning per second.
+    * What the read task saw, waiting to be logged by log_pending() from the main loop.
+    * The read task never logs itself: every log line also goes to the SD card, so during an
+    * SD write stall the read task waited behind the wav writer for the card and the I2S DMA
+    * overflowed (V1.88 bench: rate meter 40,815 / 38,946 Hz in the windows with a 220 / 310 ms
+    * stall). Guarded by pending_mux; the read task adds to it once per read().
+    */
+   struct PendingLog {
+       uint32_t wavOverruns;      ///< wav buffers overwritten before the writer had saved them
+       uint32_t writerWaits;      ///< times the read task waited for the writer instead
+       uint32_t writerWaitMaxMs;  ///< longest of those waits
+       uint32_t infOverruns;      ///< inference buffers overwritten
+       uint32_t clips;            ///< samples beyond the 16-bit range
+       uint32_t clipReads;        ///< reads with at least one clipped sample
+       uint32_t partialReads;     ///< i2s_read() returned fewer bytes than asked
+       uint32_t readErrors;       ///< i2s_read() failed or returned nothing
+       uint32_t allocFailures;    ///< no memory for the read buffer
+       uint32_t rateWindows;      ///< finished rate-meter windows
+       uint32_t rateLast;         ///< sample rate measured in the newest window
+       uint32_t rateMin;          ///< lowest / highest window since the last log
+       uint32_t rateMax;
+   };
+   PendingLog pending = {};
+   portMUX_TYPE pending_mux = portMUX_INITIALIZER_UNLOCKED;
+
+   /**
+    * Clip-warning throttling, owned by log_pending(). At a wrong I2S clock every single read
+    * clips, so collect the clip count and emit at most one warning per second.
     */
    int64_t clip_log_last_us = 0;
    uint32_t clip_accum = 0;
    uint32_t clip_reads = 0;
+
+   /// Longest the read task waits for the wav writer, see wait_for_writer()
+   TickType_t writer_wait_budget = 0;
+
+   /// The last wait timed out and the writer has not saved a buffer since: no more waiting
+   bool writer_stuck = false;
+
+   /**
+    * @brief Wait until the wav writer has saved the buffer the read task is about to refill.
+    * @param waitedMs set to how long it waited
+    * @return false if the writer was still busy after writer_wait_budget
+    */
+   bool wait_for_writer(uint32_t &waitedMs);
 
    /**
     * Raw sample tap (microphone self-test). Written by another task while the read task runs,
@@ -193,6 +230,13 @@ class I2SMEMSSampler {
      * @param ctx passed back to the listener unchanged
      */
     void set_raw_tap(i2s_raw_tap_fn_t fn, void *ctx);
+
+    /**
+     * @brief Log what the read task collected since the last call: wav/inference buffer overruns,
+     *        waits for the wav writer, clipping, I2S read errors and the measured sample rate.
+     * @note  Call it regularly (the main loop does, every <= 500 ms) and never from the read task.
+     */
+    void log_pending();
 
     /**
      *

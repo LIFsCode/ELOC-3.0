@@ -26,7 +26,10 @@
 - **Edge Impulse integration** with TFLite Micro models
 - **Both continuous and non-continuous** inference modes
 - **Configurable detection:** threshold, observation window, required detections count
-- **CSV logging** of inference results to SD card
+- **CSV logging** of inference results to SD card (one `EI-results-*.csv` per session, rows only for
+  above-threshold windows, header line of label names; header also on duty-cycled sessions since V1.88)
+- **AI in the SD log** (V1.88): one `AI summary: <s> s, windows=<n>, hits=<n>, max <label>=<score>`
+  line per 10 min / per wake instead of 4-5 lines per window (`AI_WINDOW_LOG_LEVEL`)
 - **AI-triggered recording:** detection can start WAV recording in single mode
 - **Deferred AI startup** to prevent BT command timeouts
 - **Reusable KissFFT plan** (V1.55, 2026-07-23, hardware-validated 2026-07-25):
@@ -309,6 +312,19 @@ reapply from there to resurrect it. See `activeContext.md` for the removal detai
 ## What's Left to Build / Fix
 
 ### Recently Fixed
+- [x] **AI results CSV had no header line on duty-cycled units (V1.88, fixed 2026-12-17; not yet
+  bench-tested)** — with AI on, the session folder exists from `setRecordMode`, so every timer wake
+  treated `EI-results-*.csv` as existing and appended; a session whose first detection came after the
+  first deep sleep (the normal case with duty cycle on) got a file with no label names (field
+  example: ABT26006, 606 s / 30 s). `save_inference_result_SD()` now creates the file, header first,
+  whenever `stat()` finds it missing, and the create opens with `"a"`, never `"wb"`, so existing rows
+  are never truncated. EI and TFLM alike. Wiki `Files-and-Folders` rewritten (not pushed yet). Full
+  story in `activeContext.md`.
+- [x] **SD log only reached back ~2 days on a unit running AI all day (V1.88, changed 2026-12-17; not
+  yet bench-tested)**: the per-window AI lines were over half of all log lines. They are now at
+  `AI_WINDOW_LOG_LEVEL` (`ESP_LOG_DEBUG`, compiled out), replaced by one INFO `AI summary: …` line
+  every 10 min, when AI stops and per duty-cycle wake. Bench: set the level to `ESP_LOG_INFO`.
+  Details in `activeContext.md`.
 - [x] **SD log died silently on exFAT; created dates showed the build date (V1.86, fixed 2026-11-05;
   partly hardware-verified 2026-11-19)** — a deep sleep right after the log grew into a new cluster left its
   chain running through an undefined FAT value, and from then on logging failed on every boot, before
@@ -360,6 +376,16 @@ reapply from there to resurrect it. See `activeContext.md` for the removal detai
 - [x] **Buzzer drones for seconds during LoRa uplink** — `EasyBuzzer` is non-blocking and its tone is only switched off by `EasyBuzzer.update()`, pumped once per cycle in `ElocSystem::handleSystemStatus()`. The LoRa loop runs at the tail of that same cycle, and `node.sendReceive()` blocks for the full airtime + RX1/RX2 windows (seconds at AS923 SF10-SF12). A beep started earlier in the cycle (classically the "Bluetooth ready" notification colliding with the immediate first heartbeat) kept sounding in PWM hardware for the whole transmit. Fixed by calling `EasyBuzzer.stopBeep()` at the top of `ElocLora::sendReceiveWithRecovery()` (the single blocking choke point for both heartbeat and event uplinks) so no uplink can leave a tone droning.
 
 ### Known Issues
+- [x] **44.1 kHz units lost ~8 % of real time (2026 field data) — old firmware only; V1.88
+  bench-clean, remaining leaks fixed in V1.89 (build only, 2026-12-18).** Single samples missed by the
+  I2S DMA when DFS takes APB to 10 MHz with I2S on the APLL (LIFsCode/ELOC-3.0#30); V1.3/V1.41 never
+  called their fix. V1.89 applies the 20 MHz floor at >= 30 kHz in every PM profile (it was missing in
+  `CONFIG_DEFAULT`, which runs while Bluetooth defers a profile change: 0.6-2.8 % lost on the bench),
+  stops the I2S read task from writing log lines (it waited behind SD stalls and the DMA overflowed),
+  and lets it wait up to 151 ms for a slow wav writer instead of overwriting the buffer. To verify on
+  hardware: 44.1 kHz recording-only and an AI mode started over Bluetooth, rate meter ~44,100 Hz in
+  every window, `Waited for the wav writer` lines instead of `wav buffer overrun`. Details:
+  `README-I2S-Clock-And-LightSleep-Issues.md`, Problem 4.
 - [x] **One I2S DMA buffer (~64 ms) lost every 2^20 frames — FIXED in V1.85, bench-verified
   2026-11-19 (found 2026-11-18)**. Every recording loses one DMA buffer of audio
   (1023 frames, 64 ms) once per 2^20 frames counted from I2S start: 65.5 s at 16 kHz, ~3.5 s per hour.

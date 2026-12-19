@@ -230,11 +230,6 @@ public:
 
     uint16_t getTemperaure();
 
-    /// @brief Checks and adjusts the power management options if it is necessary based on the required I2S sample rate
-    /// @param sample_rate sample rate in Hz
-    /// @return ESP_OK on success, error code otherwise
-    esp_err_t pm_check_ForRecording(int sample_rate);
-
     /// @brief Configures the Power Management based on the currently targeted PmProfile
     ///        (CONFIG_DEFAULT reads the frequencies from the ElocConfig).
     /// @warning Must not be called while the Bluetooth controller is running: switching

@@ -14,6 +14,7 @@ was broken were the two software clocks used to measure it. See Problem 3.
 | Problem 1 — I2S runs 8× too fast after a deep-sleep wake | Root-caused, two fixes; Fix B soaked over 632 wakes with APLL on (2026-11-17) |
 | Problem 2 — RTCWDT reboots from automatic light sleep | Root-caused; light sleep now disabled and clamped |
 | Problem 3 — DFS corrupts `esp_timer` **and** the FreeRTOS tick | **RESOLVED** — DFS removed in V1.59; back for recording-only in V1.84 with a 100 Hz tick (skew ~5 %) |
+| Problem 4 — 44.1 kHz field units lose ~8 % of real time | Old firmware only (V1.3/V1.41); V1.84+ bench-clean in recording-only; remaining leaks closed in V1.89 (not yet bench-tested) |
 
 ---
 
@@ -300,6 +301,65 @@ config"*. It was not adopted because the closing summary recorded the opposite c
 > 5. it is still unclear why `esp_timer_get_time` and `gettimeofday` show different accuracies
 
 Point 2 is wrong; point 5 is answered above.
+
+---
+
+## Problem 4 — 44.1 kHz field units lose ~8 % of real time (investigated 2026-12-17/18)
+
+**Status: old firmware only. V1.88 bench-clean in recording-only mode; two smaller leaks fixed in V1.89.**
+
+### Symptom
+
+The 2026 ABT deployment had 16 units at 44.1 kHz (recording only, `cpuMinFrequencyMHZ` 10,
+`MicUseAPLL` true, V1.3 or V1.41). Every WAV holds exactly 3600 s of samples, but consecutive file
+names are 3,905-3,931 s apart (median ~3,920). Fitting the loudness envelope against a 16 kHz neighbour
+gives a stretch of 1.09-1.13 inside the file, so the audio itself is short, not a gap between files.
+16 kHz units with the same config: 3,599-3,606 s.
+
+### Cause: single samples missed by the I2S DMA at a 10 MHz APB
+
+This is [#30](https://github.com/LIFsCode/ELOC-3.0/issues/30) (2023, still open). With `use_apll` the
+IDF driver takes only `ESP_PM_NO_LIGHT_SLEEP` (`driver/i2s.c`), so DFS may take APB, which follows the
+CPU below 80 MHz, down to `min_freq_mhz`. LIFsCode captured the I2S bus at ~44 kHz: clock and data
+correct, but **single samples missing** in the WAV (~6 per 128-sample block). Min >= 20 MHz, or APLL off,
+removed it. Evenly scattered drops sound like a higher pitch ("voice like on helium" in that issue's test
+table) plus noise. The clock itself is exact: at 44.1 kHz the driver sets APLL 22.5792 MHz, `mclk_div`
+2, `bclk_div` 4 (`APLL expected frequency is 22579200 Hz, real frequency is 22579193 Hz`).
+
+The fix, `ElocSystem::pm_check_ForRecording()`, was lost in the AI merge: V1.3 and V1.41 define it
+but never call it. In the field audio a 16 kHz neighbour's tonal lines (8-20 Hz wide at 2.9-5.9 kHz)
+vanish when 8 % single drops are simulated, and the 44.1 kHz files have no such lines at all
+(`C:\Development\ELOC\tmp\linewidth.mjs`).
+
+### Bench, V1.88 (ELOC_00190, 2026-12-18, 44.1 kHz, 60 s files)
+
+| Phase | Profile in force | Rate meter | Verdict |
+|---|---|---|---|
+| Recording-only, BT off, ~61 min | `RECORDING_LOW_POWER` 80/20 MHz | 44,062-44,101 Hz | clean: names 60.11 s apart for 60.05 s audio; 4 kHz tone at 3999.8 Hz, width at resolution |
+| `recordOn_detectOn`, BT connected, 47 s | `CONFIG_DEFAULT` (stored min 10 MHz), `AI_MAX_PERF` deferred | 42,856-43,829 Hz | 0.6-2.8 % lost: #30 in small form |
+| Two SD stalls (WorstCase 220 / 310 ms) | `RECORDING_LOW_POWER` | 40,815 / 38,946 Hz for one window | 4-6 `wav buffer overrun` each, plus DMA overflow |
+
+The DMA overflow in the stalls came from logging: the read task's `wav buffer overrun` warning also
+goes to the SD card, so it waited behind the stalled wav writer for the card.
+
+### Fixes (V1.89)
+
+1. **20 MHz floor at >= 30 kHz in every PM profile** (`pm_configure()`), so the deferred-profile window
+   while Bluetooth is up is covered too. `pm_check_ForRecording()` removed.
+2. **The I2S read task does not log any more.** It counts overruns, clipping, read errors and the
+   rate-meter windows; `I2SMEMSSampler::log_pending()` logs them from the main loop with the same
+   wording.
+3. **It waits for a slow writer instead of overwriting its buffer**, for up to (DMA buffers - 3) x 512
+   frames (151 ms at 44.1 kHz) while the DMA ring holds the audio, and re-notifies a writer that missed
+   the swap during a file change. Stall tolerance at 44.1 kHz: ~290 ms (was one wav buffer, 139 ms).
+   Longer stalls still lose audio; the next step would be a larger buffer in PSRAM with an internal
+   staging buffer for the SD writes.
+
+### Field guidance
+
+- **V1.41 or older:** don't record at 44.1 kHz, or set `cpuMinFrequencyMHZ` to 80 (or `MicUseAPLL`
+  false) from the app first. No reflash needed.
+- **V1.84 and later:** 44.1 kHz is fine in recording-only mode (verified on V1.88).
 
 ---
 

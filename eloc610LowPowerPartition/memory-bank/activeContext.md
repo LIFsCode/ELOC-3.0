@@ -1,5 +1,99 @@
 ﻿# Active Context
 
+## 44.1 kHz audio loss: field cause found, V1.88 bench-clean, V1.89 leaks fixed (2026-12-18, build only)
+
+The 2026 ABT units at 44.1 kHz lost ~8 % of real time (scattered single samples, LIFsCode/ELOC-3.0#30:
+APLL + DFS down to a 10 MHz APB; V1.3/V1.41 never called `pm_check_ForRecording()`). A V1.88 bench run
+on ELOC_00190 (44.1 kHz, 60 s files) was clean in recording-only mode but showed two leaks, fixed in
+V1.89: the 20 MHz floor was missing in `CONFIG_DEFAULT` (runs while Bluetooth defers a profile change;
+0.6-2.8 % lost), and the I2S read task's own log lines waited behind SD stalls, so the DMA overflowed.
+Now `pm_configure()` floors every profile, the read task only counts (`log_pending()` logs from the main
+loop), and it waits up to 151 ms for a slow wav writer before overwriting. **Next:** bench V1.89 at
+44.1 kHz (recording-only for an hour, plus an AI mode started over Bluetooth). Full write-up:
+`README-I2S-Clock-And-LightSleep-Issues.md`, Problem 4.
+
+## AI results CSV lost its header on duty-cycled units: fixed 2026-12-17, V1.88, not yet bench-tested
+
+**Symptom.** `EI-results-ID-737522-DEPLOY-VER-14.csv` from ABT26006 (session
+`ABT26006_1776933010425`, `recordOff_detectOn`, duty cycle 606 s sleep / 30 s awake) starts straight
+with data rows (`05:12:01 Fri, Apr 24 2026 , 0.03, 0.97`), no `Hour:Min:Sec Day, Month Date Year
+,background ,chainsaw` line. Harmless for a two-label model, but for a model with several target
+labels (rumble + trumpet) the columns cannot be told apart, and the web app's planned Recordings
+scanner reads the label names from that header to stay model-agnostic.
+
+**Cause.** `setRecordMode` creates the session folder as soon as AI is switched on
+(`ElocCommands.cpp`, "Creating session folder early"), so the session ID is in RTC before any
+detection. Every timer wake restored it and set `inference_result_file_SD_available = true`
+unconditionally (`setup()`), so `save_inference_result_SD()` went straight to `fopen(FILE_APPEND)`.
+When the session's first above-threshold window came after the first deep sleep, that append created
+the file with no header. Only a detection in the very first awake window (before any sleep) got the
+header.
+
+**Fix (`src/main.cpp`).** `save_inference_result_SD()` (already holding `sd_card.claimFs()`) calls
+`create_inference_result_file_SD()` when the flag is false **or** `stat()` says the file does not exist.
+`create_inference_result_file_SD()` opens with `"a"` instead of `"wb"`, so even a false "missing"
+can never truncate a file with rows in it; the restored session keeps its folder because
+`session_folder_created` is already true on that path. Same code for EI and TFLM (labels from
+`aiRuntime.get_ei_classifier_inferencing_categories(i)`). Cost: one `stat` per written row, and rows
+are written only for above-threshold windows. Log on the fixed path: `Timer wake: will append to
+session CSV (header added if new)` at boot, then `AI results filename: ...` at the first detection.
+
+**Old files.** Headerless files from earlier firmware keep their scores in model label order; the web
+app side handles them with a model-to-labels lookup. Model Results Comparison
+(`ELOC_management/src/utils/modelComparison.ts` `parseCsvWithHeader`) always treats line 1 as the
+header, so on a headerless file it drops the first detection and keeps that data row as `headerLine`
+(which then heads a labeled export); it never reads label names and assumes [2] = background,
+[3] = target, so for a 3-label model the third score lands in `importedLabel`. Reported, not changed.
+
+**Wiki.** `Files-and-Folders.md` claimed the CSV was named like a WAV (`Grid28_<session>_<time>.csv`).
+Rewritten with the real names, header, row format and the pre-V1.88 caveat; committed in a scratch
+clone, **not pushed** (wait until V1.88 is pushed). Patch also saved outside the repo.
+
+**Still owed:** bench test (duty cycle on, no detection in the first awake window, detection after
+the first timer wake, CSV must start with two empty lines and the header), on `esp32dev-ei`; TFLM
+build compiles the same function, not separately tested.
+
+### Same version: per-window AI log lines out of the SD log (2026-12-17, V1.88)
+
+**Why.** The SD log keeps `logConfig.maxFiles` × `maxFileSize` (10 × 5 MB). ABT26006 (duty cycle,
+30 s awake / 606 s asleep) wrote 718,007 lines in 27 days, 406k of them per-window AI lines (~101.5k
+each of `Cycles taken to run inference`, `(DSP: … ms.)`, `    background: …`, `    chainsaw: …`).
+Duty cycle off, AI listens ~20× as long, so the log would only reach back ~2 days (estimate).
+
+**How the SD log filters.** No filter of its own: `Logging::esp_log_to_scard()` hooks
+`esp_log_set_vprintf`, so the card gets exactly what esp_log emits, and serial gets the same.
+Every `sdkconfig.<env>` has `CONFIG_LOG_MAXIMUM_LEVEL=3` (INFO), so DEBUG/VERBOSE calls are compiled
+out (`LOG_LOCAL_LEVEL` defaults to it) and the runtime default is INFO too.
+
+**Change (`src/main.cpp`, `include/project_config.h`).**
+- The per-window lines go through
+  `ESP_LOG_LEVEL_LOCAL(AI_WINDOW_LOG_LEVEL, …)`, which is exactly what `ESP_LOGD` expands to:
+  `(DSP: …)` and `    <label>: <score>` in `handleClassification()` (both runtimes), and on Edge
+  Impulse `Cycles taken to run inference`, the `DSP-pre: gpsUp=…` V1.54 heap diagnostic (also per
+  window, newer than the ABT26006 log) and the anomaly score (anomaly models only).
+- `AI_WINDOW_LOG_LEVEL` is `ESP_LOG_DEBUG`. **Bench:** set it to `ESP_LOG_INFO` and rebuild; every
+  window is then on serial **and** on the SD log, since both get the same output (turn
+  `logConfig.logToSdCard` off for serial only). TFLM has no `Cycles taken` line.
+- New INFO line `AI summary: 30 s, windows=27, hits=1, max chainsaw=0.97`: one `, max <label>=<0.00>`
+  per target label (not background/other/others), highest score in the period whether above the
+  threshold or not. `hits` = windows with a target above the threshold (= CSV rows when the card
+  is fine). Logged every `AI_SUMMARY_INTERVAL_S` (600 s) on the AI task, when the main loop stops AI
+  (rest of the period), and in `prepareCyclicDeepSleep()` after AI stops (forced while AI was
+  running, so a wake with AI on and no window logs `windows=0, hits=0` and no `max`). The counters
+  sit behind a portMUX; scores in thousandths, so no FPU use inside the critical sections.
+- `isTargetLabel()` now holds the background/other/others rule, used by the threshold check and the
+  summary.
+- Unchanged at INFO: `Detection above threshold`, `Detection criteria met`, `This wake detections`,
+  `Boot #… complete`, `Edge impulse model version`. The LoRa key boot line is untouched on purpose
+  (the user wants it kept).
+
+**Consumers.** The recordings scanner (`ELOC_management/tools/recordings-scanner/lib/logs.mjs`)
+counted windows from `(DSP:` lines and read label names from the score lines; from V1.88 it has to
+read `AI summary` lines instead (the owning session has the format).
+
+**Still owed:** bench count of log lines per minute with AI 24/7, before and after; a detection still
+logs `Detection above threshold`; the summary shows on a duty-cycle wake and every 10 min.
+
 ## Recording-only power: CPU scaling back on a 100 Hz tick (bench test 2026-11-16/17, made standard as V1.84, committed 2026-11-18)
 
 **V1.84 = the bench result made standard** (committed to `EDsteve/Patrol` 2026-11-18 along with the merged mic test; built, not yet
@@ -352,6 +446,14 @@ New build env **`esp32dev-tflm`**. It runs the INT8 "device model package" that 
 Model Training builds after every job, directly on TensorFlow Lite Micro, with no Edge Impulse code
 linked. The plan (T0–T8, decisions, acceptance) is `README-TFLM-Runtime-Plan.md`, and the user
 guide is the top section of `README-ai.md`. `esp32dev-ei` stays the shipped build and the fallback.
+
+**Compiled-in model in the working tree (2026-10-13, uncommitted):** Marc Wieland's
+`eloc2ds_rumbles_trumpets_seed89_conf3_bgr2_hnr1` (background/rumble/trumpet, 8 kHz, 3 s windows,
+PCEN `first_frame`, 3.6 M MAC, arena estimate 217 KB), converted from his `model.keras`. It replaced
+the chainsaw retrain `dFVftlCQI5Tf5YMF3xXo`. Package, verification, recommended app settings and a
+backup of the chainsaw files are in
+`C:\Development\ELOC\rumble-training\device_packages\marc-eloc2ds-rumble-trumpet-s89\README.md`.
+`test_generic_mel_frontend` passes with it (8/8). On hardware it is still untested.
 
 **Shape.**
 - `include/ai_runtime.h` makes `AiRuntime` either `EdgeImpulse` or `ElocDetector`.

@@ -24,7 +24,7 @@
 
         #define BLUETOOTH_CLASSIC
 
-        #define VERSION "ELOC-P_V1.87"
+        #define VERSION "ELOC-P_V1.89"
 
         #define STATUS_LED          GPIO_NUM_4
         #define BATTERY_LED         GPIO_NUM_4
@@ -309,6 +309,24 @@
  */
 
 #define AI_INCREASE_CPU_FREQ
+
+/**
+ * @brief Log level of the per-window AI lines: "(DSP: .. Classification: .. Anomaly: ..)", the score
+ *        of every label, and for Edge Impulse "Cycles taken to run inference" and "DSP-pre"
+ * @note  ESP_LOG_DEBUG in the field: the builds' maximum log level is INFO (sdkconfig
+ *        CONFIG_LOG_MAXIMUM_LEVEL), so these lines are compiled out and reach neither serial nor the
+ *        SD log. They were over half of all log lines, so the 10 x 5 MB SD log now covers a whole
+ *        deployment. Set ESP_LOG_INFO for bench work: every window on serial and the SD log again.
+ *        The "AI summary" line (AI_SUMMARY_INTERVAL_S) reports either way.
+ */
+#define AI_WINDOW_LOG_LEVEL ESP_LOG_DEBUG
+
+/**
+ * @brief Seconds between "AI summary" log lines while AI runs: windows classified, windows above the
+ *        threshold, highest score per target label. One is also logged when AI stops, and before a
+ *        duty-cycle deep sleep, so a duty-cycled unit gets one per wake.
+ */
+#define AI_SUMMARY_INTERVAL_S 600
 
 /**
  * @brief Most labels (classes) one model may have, including background

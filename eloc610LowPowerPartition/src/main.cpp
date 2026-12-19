@@ -604,13 +604,12 @@ static int inferenceResultColumns() {
 }
 
 /**
- * @brief Create file to save inference results
+ * @brief Create file to save inference results, starting with the header line of label names
  * @attention This function presumes SD card check has already been done
- * @note If the file doesn't exits it will be created with the following details:
- *          EI Project ID, 186372
- *          EI Project owner, EDsteve
- *          EI Project name, trumpet
- *          EI Project deploy version, 2
+ * @note The header ("Hour:Min:Sec Day, Month Date Year ,<label0> ,<label1> ...") is what tells a
+ *       reader which column is which label, so every results file must start with it. Opened in
+ *       append mode, never "w": if the file somehow exists already (it belongs to this session, the
+ *       session folder name is unique), its rows are kept rather than truncated.
  * @return 0 on success, -1 on fail
  */
 int create_inference_result_file_SD() {
@@ -624,7 +623,7 @@ int create_inference_result_file_SD() {
         ESP_LOGI(TAG, "AI results filename: %s", ei_results_filename.c_str());
     }
 
-    FILE *fp_result = fopen(ei_results_filename.c_str(), "wb");
+    FILE *fp_result = fopen(ei_results_filename.c_str(), "a");
     if (!fp_result) {
         ESP_LOGE(TAG, "Failed to open file for writing");
         return -1;
@@ -683,7 +682,14 @@ int save_inference_result_SD(String results_string) {
     }
 
     int ret = 0;
-    if (inference_result_file_SD_available == false) {
+    // A duty-cycle timer wake restores the session and marks the file available with only its name
+    // known (see setup()): with AI on, setRecordMode creates the session folder before any
+    // detection, so the session's first above-threshold window often comes after the first deep
+    // sleep and the file does not exist yet. A plain append would then create it with no header,
+    // leaving the label columns unnamed. So create it, header first, whenever it is missing.
+    struct stat st;
+    if (inference_result_file_SD_available == false ||
+        stat(ei_results_filename.c_str(), &st) != 0) {
         ret = create_inference_result_file_SD();
     }
 
@@ -707,6 +713,111 @@ int save_inference_result_SD(String results_string) {
 }
 
 /**
+ * @brief Whether a label is a target sound: anything but "background", "other" or "others"
+ * @note  A TFLM model's label 0 is always one of these, its package is rejected otherwise
+ */
+static bool isTargetLabel(const char* label) {
+    return (strcmp(label, "background") != 0) &&
+           (strcmp(label, "other") != 0) &&
+           (strcmp(label, "others") != 0);
+}
+
+/**
+ * "AI summary" log line, standing in for the per-window lines (AI_WINDOW_LOG_LEVEL) so the SD log
+ * still shows that AI ran, how many windows were above the threshold, and which labels the model has.
+ * Filled on the AI task (handleClassification), logged from there every AI_SUMMARY_INTERVAL_S, and
+ * from the main task when AI stops and before a duty-cycle sleep, so it sits behind a lock. Scores
+ * are kept in thousandths, so nothing inside the critical sections uses the FPU.
+ */
+struct AiSummary {
+    int64_t startUs;                          ///< esp_timer time of the period's first window
+    uint32_t windows;                         ///< windows classified
+    uint32_t hits;                            ///< windows with a target label above the threshold
+    size_t labelCount;
+    const char* labels[AI_LABEL_CAPACITY];    ///< the runtime's static label strings
+    uint16_t maxMilli[AI_LABEL_CAPACITY];     ///< highest score per label, 0..1000
+};
+static AiSummary aiSummary = {};
+static portMUX_TYPE aiSummaryMux = portMUX_INITIALIZER_UNLOCKED;
+
+/**
+ * @brief Log the "AI summary" line for the period so far and start a new one
+ * @param force  log even if no window was classified (duty-cycle sleep with AI on)
+ * @note  Format, one line, label part repeated per target label:
+ *          AI summary: 30 s, windows=27, hits=1, max chainsaw=0.97
+ *        "max" is the highest score of that label in the period, whether or not it was above the
+ *        threshold. With no window classified the "max" part is left out.
+ */
+static void logAiSummary(bool force) {
+    AiSummary s;
+    portENTER_CRITICAL(&aiSummaryMux);
+    memcpy(&s, &aiSummary, sizeof(s));
+    memset(&aiSummary, 0, sizeof(aiSummary));
+    portEXIT_CRITICAL(&aiSummaryMux);
+
+    if (s.windows == 0 && !force) {
+        return;
+    }
+
+    const int64_t periodS = (s.windows > 0) ? (esp_timer_get_time() - s.startUs) / 1000000LL : 0;
+    char line[256];
+    int len = snprintf(line, sizeof(line), "AI summary: %lld s, windows=%u, hits=%u",
+                       periodS, static_cast<unsigned>(s.windows), static_cast<unsigned>(s.hits));
+    for (size_t ix = 0; s.windows > 0 && ix < s.labelCount; ix++) {
+        if (len < 0 || len >= static_cast<int>(sizeof(line))) {
+            break;
+        }
+        if (isTargetLabel(s.labels[ix])) {
+            len += snprintf(line + len, sizeof(line) - len, ", max %s=%.2f", s.labels[ix],
+                            s.maxMilli[ix] / 1000.0f);
+        }
+    }
+    ESP_LOGI(TAG, "%s", line);
+}
+
+/**
+ * @brief Add one classified window to the "AI summary"; logs it once AI_SUMMARY_INTERVAL_S is over
+ * @note  Runs on the AI task
+ */
+static void addWindowToAiSummary(const char* const* labels, const float* values, size_t count, bool hit) {
+    const int64_t nowUs = esp_timer_get_time();
+    bool due = false;
+
+    // Outside the lock: the only float work. NaN or below 0 counts as 0, above 1 as 1.
+    uint16_t milli[AI_LABEL_CAPACITY];
+    for (size_t ix = 0; ix < count; ix++) {
+        const float v = values[ix];
+        milli[ix] = (v > 0.0f) ? ((v < 1.0f) ? static_cast<uint16_t>(v * 1000.0f + 0.5f) : 1000) : 0;
+    }
+
+    portENTER_CRITICAL(&aiSummaryMux);
+    if (aiSummary.windows == 0) {
+        aiSummary.startUs = nowUs;
+        aiSummary.labelCount = count;
+        for (size_t ix = 0; ix < count; ix++) {
+            aiSummary.labels[ix] = labels[ix];
+            aiSummary.maxMilli[ix] = milli[ix];
+        }
+    } else {
+        for (size_t ix = 0; ix < count && ix < aiSummary.labelCount; ix++) {
+            if (milli[ix] > aiSummary.maxMilli[ix]) {
+                aiSummary.maxMilli[ix] = milli[ix];
+            }
+        }
+    }
+    aiSummary.windows++;
+    if (hit) {
+        aiSummary.hits++;
+    }
+    due = (nowUs - aiSummary.startUs) >= (static_cast<int64_t>(AI_SUMMARY_INTERVAL_S) * 1000000LL);
+    portEXIT_CRITICAL(&aiSummaryMux);
+
+    if (due) {
+        logAiSummary(false);
+    }
+}
+
+/**
  * @brief What happens with one classified window, for both AI runtimes
  *
  * Threshold (strictly greater), start of a single recording, observation window, event count for
@@ -727,7 +838,8 @@ static void handleClassification(const char* const* labels, const float* values,
         count = AI_LABEL_CAPACITY;
     }
 
-    ESP_LOGI(TAG, "(DSP: %d ms., Classification: %d ms., Anomaly: %d ms.)",
+    // Per-window lines: compiled out in the field (AI_WINDOW_LOG_LEVEL), "AI summary" reports instead
+    ESP_LOG_LEVEL_LOCAL(AI_WINDOW_LOG_LEVEL, TAG, "(DSP: %d ms., Classification: %d ms., Anomaly: %d ms.)",
             dspMs, classificationMs, anomalyMs);
 
     String file_str;
@@ -736,7 +848,7 @@ static void handleClassification(const char* const* labels, const float* values,
     uint32_t numEventsDetected = 0;
 
     for (size_t ix = 0; ix < count; ix++) {
-        ESP_LOGI(TAG, "    %s: %f", labels[ix], values[ix]);
+        ESP_LOG_LEVEL_LOCAL(AI_WINDOW_LOG_LEVEL, TAG, "    %s: %f", labels[ix], values[ix]);
 
         // Build string to save to inference results file
         file_str += ", ";
@@ -748,10 +860,7 @@ static void handleClassification(const char* const* labels, const float* values,
          * (a TFLM model's label 0 is always one of these, its package is rejected otherwise)
          */
 
-        if ((strcmp(labels[ix], "background") != 0) &&
-            (strcmp(labels[ix], "other") != 0) &&
-            (strcmp(labels[ix], "others") != 0) &&
-            values[ix] > threshold) {
+        if (isTargetLabel(labels[ix]) && values[ix] > threshold) {
 
             ESP_LOGI(TAG, "Detection above threshold: %s (%.3f > %.3f)",
                     labels[ix], values[ix], threshold);
@@ -786,6 +895,8 @@ static void handleClassification(const char* const* labels, const float* values,
     if (numEventsDetected > 0) {
         aiRuntime.updateEventInfo(detectedLabels, detectedValues, numEventsDetected);
     }
+
+    addWindowToAiSummary(labels, values, count, numEventsDetected > 0);
 
     file_str += "\n";
     // Save results to CSV if any detection above threshold occurred (not just LoRa criteria)
@@ -833,8 +944,8 @@ void ei_callback_func() {
         // TEMP DIAG (V1.54 DSP 600->900ms hunt): does EI's internal-heap headroom collapse when the
         // GPS burst is powered? If internal_largest dips below the EI hot-buffer size while gpsUp=1 and
         // DSP reads ~900ms, the +1KB GPS_TASK_STACK bump is spilling the FFT buffers to PSRAM. Remove
-        // once the cause is confirmed.
-        ESP_LOGI(TAG, "DSP-pre: gpsUp=%d internal_free=%u internal_largest=%u",
+        // once the cause is confirmed. Per window, so AI_WINDOW_LOG_LEVEL (compiled out in the field).
+        ESP_LOG_LEVEL_LOCAL(AI_WINDOW_LOG_LEVEL, TAG, "DSP-pre: gpsUp=%d internal_free=%u internal_largest=%u",
                  ElocGPS::GetInstance().isInitialized(),
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -845,7 +956,8 @@ void ei_callback_func() {
             EI_IMPULSE_ERROR r = aiRuntime.run_classifier(&signal, &result);
         #endif  // AI_CONTINUOUS_INFERENCE
 
-        ESP_LOGI(TAG, "Cycles taken to run inference = %d", (cpu_hal_get_cycle_count() - startCounter));
+        ESP_LOG_LEVEL_LOCAL(AI_WINDOW_LOG_LEVEL, TAG, "Cycles taken to run inference = %d",
+                            (cpu_hal_get_cycle_count() - startCounter));
 
         if (r != EI_IMPULSE_OK) {
             ESP_LOGE(TAG, "ERR: Failed to run classifier (%d)", r);
@@ -870,7 +982,7 @@ void ei_callback_func() {
                                      result.timing.dsp, result.timing.classification, result.timing.anomaly);
 
             #if EI_CLASSIFIER_HAS_ANOMALY == 1
-                ESP_LOGI(TAG, "    anomaly score: %f", result.anomaly);
+                ESP_LOG_LEVEL_LOCAL(AI_WINDOW_LOG_LEVEL, TAG, "    anomaly score: %f", result.anomaly);
             #endif  // EI_CLASSIFIER_HAS_ANOMALY
 
             #ifdef AI_CONTINUOUS_INFERENCE
@@ -1033,12 +1145,15 @@ void prepareCyclicDeepSleep() {
     }
 
     // Stop AI inference if running
-    if (aiRuntime.get_status() == AiRuntime::Status::running) {
+    const bool aiWasRunning = (aiRuntime.get_status() == AiRuntime::Status::running);
+    if (aiWasRunning) {
         ESP_LOGI(TAG, "Stopping AI inference for sleep");
         ai_run_enable = false;
         aiRuntime.set_status(AiRuntime::Status::not_running);
         delay(100); // Give inference thread time to stop
     }
+    // One "AI summary" per wake; with AI on also when no window ran, so the log shows that
+    logAiSummary(aiWasRunning);
     #endif
 
     // Cleanly close any open WAV file BEFORE stopping I2S. Setting the mode to disabled
@@ -1712,12 +1827,14 @@ void app_main(void) {
 
 #ifdef ELOC_AI_ENABLED
     if (sessionRestored) {
-        // Build the CSV filename so save_inference_result_SD() can append directly
-        // without calling create_inference_result_file_SD() which would overwrite with headers.
+        // Build the CSV filename so save_inference_result_SD() appends to this session's file.
+        // It creates the file with its header only if it does not exist yet (no detection so far
+        // in this session), and never rewrites an existing one.
         // Not before this point: the TFLM file name carries the job id of the loaded model.
         ei_results_filename = buildInferenceResultFilename();
-        inference_result_file_SD_available = true;  // Skip header re-creation, just append
-        ESP_LOGI(TAG, "Timer wake: will append to existing CSV: %s", ei_results_filename.c_str());
+        inference_result_file_SD_available = true;
+        ESP_LOGI(TAG, "Timer wake: will append to session CSV (header added if new): %s",
+                 ei_results_filename.c_str());
     }
 #endif
 
@@ -2091,6 +2208,10 @@ void app_main(void) {
         // recording-only = 80 MHz). Deferred internally while Bluetooth is up.
         updatePmProfileFromRecordingMode();
 
+        // Log what the I2S read task saw (overruns, clipping, measured sample rate). That task
+        // must not log itself: log lines go to the SD card, which can stall for 300 ms.
+        input.log_pending();
+
         // Need to start I2S?
         // Note: Once started continues to run..
         // The microphone self-test (setMicTest) asks for it here too, so this loop stays the only
@@ -2140,6 +2261,7 @@ void app_main(void) {
             if (ai_run_enable == false && (aiRuntime.get_status() == AiRuntime::Status::running)) {
                 ESP_LOGI(TAG, "Stopping AI thread");
                 aiRuntime.set_status(AiRuntime::Status::not_running);
+                logAiSummary(false);  // the rest of the period, so it is not added to the next start
             } else if (ai_run_enable == true && (aiRuntime.get_status() == AiRuntime::Status::not_running)) {
                 ESP_LOGI(TAG, "Starting AI thread");
                 if (aiRuntime.start_ei_thread(ai_callback_func) != ESP_OK) {

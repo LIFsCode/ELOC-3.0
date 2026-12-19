@@ -37,6 +37,18 @@ void I2SMEMSSampler::init(i2s_port_t _i2s_port, const i2s_pin_config_t &_i2s_pin
     i2s_sampling_rate = _i2s_config.sample_rate;
     writer = nullptr;
 
+    /**
+     * While the read task waits for the wav writer the DMA ring keeps filling. The driver queues
+     * dma_buf_count - 1 full buffers and drops the oldest beyond that; leave two more for the
+     * buffer the hardware is filling and a 100 Hz tick of overshoot. 151 ms at 44.1 kHz, 416 ms
+     * at 16 kHz.
+     */
+    const int spareBuffers = _i2s_config.dma_buf_count - 3;
+    const uint32_t budgetMs = ((i2s_sampling_rate > 0) && (spareBuffers > 0)) ?
+        static_cast<uint32_t>((static_cast<uint64_t>(spareBuffers) * _i2s_config.dma_buf_len * 1000) /
+                              i2s_sampling_rate) : 0;
+    writer_wait_budget = pdMS_TO_TICKS(budgetMs);
+
     if (1) {
         ESP_LOGI(TAG, "i2s_port = %d", i2s_port);
         ESP_LOGI(TAG, "i2s_sampling_rate = %d", i2s_sampling_rate);
@@ -176,9 +188,13 @@ int I2SMEMSSampler::read()
      * inference is not running or wav recording is not in progress.
      * It is the responsibility of the consuming task (i.e. inference or
      * wav writer) to cope with this situation.
+     *
+     * Counted here and logged later by log_pending(), never from this task.
     */
-    bool writer_buffer_overrun = false;
-    bool inference_buffer_overrun = false;
+    uint32_t writer_overruns = 0;
+    uint32_t writer_waits = 0;
+    uint32_t writer_wait_max_ms = 0;
+    uint32_t inference_overruns = 0;
 
     // Count how many times the sample exceeds the 16 bit range
     auto sound_clip_count = 0;
@@ -208,7 +224,11 @@ int I2SMEMSSampler::read()
     #endif
 
     if (raw_samples == NULL) {
-        ESP_LOGE(TAG, "Could not allocate memory for samples");
+        portENTER_CRITICAL(&pending_mux);
+        pending.allocFailures++;
+        portEXIT_CRITICAL(&pending_mux);
+        // The caller loops straight back into read(): yield, or this task starves core 0
+        vTaskDelay(1);
         return 0;
     }
 
@@ -228,19 +248,24 @@ int I2SMEMSSampler::read()
 
     auto result = i2s_read(i2s_port, raw_samples, sizeof(int32_t) * i2s_samples_to_read, &bytes_read, portMAX_DELAY);
 
-    if (result != ESP_OK) {
-        ESP_LOGE(TAG, "Error in I2S read : %d", result);
-    }
-
     // Convert the number of bytes into the number of samples
     int samples_read = bytes_read / sizeof(int32_t);
     ESP_LOGV(TAG, "samples_read = %d", samples_read);
 
+    if ((result != ESP_OK) || (bytes_read == 0)) {
+        portENTER_CRITICAL(&pending_mux);
+        pending.readErrors++;
+        portEXIT_CRITICAL(&pending_mux);
+    }
+
     if (bytes_read == 0) {
-      ESP_LOGE(TAG, "Error in I2S read : %d", bytes_read);
+        // i2s_read() returns at once when the driver is not installed: yield, as above
+        vTaskDelay(1);
     } else {
         if (bytes_read < sizeof(int32_t) * i2s_samples_to_read) {
-            ESP_LOGW(TAG, "Partial I2S read");
+            portENTER_CRITICAL(&pending_mux);
+            pending.partialReads++;
+            portEXIT_CRITICAL(&pending_mux);
         }
 
         // Microphone self-test: gets the untouched I2S words, before the volume shift below
@@ -341,14 +366,33 @@ int I2SMEMSSampler::read()
                 writer->buffers[writer->buf_select][writer->buf_count++] = processed_sample_16bit;
 
                 if (writer->buf_count >= writer->buffer_size_in_samples) {
+                    /**
+                     * buf_ready still set means the writer has not finished saving the other
+                     * buffer, which the swap below hands back to us. Wait for it rather than
+                     * overwrite it: the DMA ring holds the audio meanwhile, so an SD write may
+                     * take one wav buffer plus writer_wait_budget (~139 + 151 ms at 44.1 kHz)
+                     * instead of one wav buffer before audio is lost. Only overwrite after that.
+                     */
+                    if (writer->wav_recording_in_progress && writer->buf_ready == 1) {
+                        uint32_t waitedMs = 0;
+                        if (writer_stuck) {
+                            // Gave up last time and the writer has not finished a write since
+                            // (e.g. a card pulled mid-write): do not hold up the inference feed
+                            writer_overruns++;
+                        } else if (wait_for_writer(waitedMs)) {
+                            writer_waits++;
+                            if (waitedMs > writer_wait_max_ms) writer_wait_max_ms = waitedMs;
+                        } else {
+                            writer_overruns++;
+                            writer_stuck = true;
+                        }
+                    } else {
+                        writer_stuck = false;
+                    }
+
                     // Swap buffers and set buf_ready
                     writer->buf_select ^= 1;
                     writer->buf_count = 0;
-
-                    // If recording a wav file & overrun => flag
-                    if (writer->wav_recording_in_progress && writer->buf_ready == 1) {
-                        writer_buffer_overrun = true;
-                    }
                     writer->buf_ready = 1;
 
                     // Note: Trying to write to SD card here causes poor performance
@@ -376,7 +420,7 @@ int I2SMEMSSampler::read()
 
                         // If running inference & buffer overrun => flag
                         if (inference->status_running == true && inference->buf_ready == 1) {
-                            inference_buffer_overrun = true;
+                            inference_overruns++;
                         }
 
                         inference->buf_ready = 1;
@@ -427,36 +471,16 @@ int I2SMEMSSampler::read()
         #endif  // ELOC_AI_ENABLED
     }
 
-    if (writer_buffer_overrun == true) {
-        ESP_LOGW(TAG, "wav buffer overrun");
-    }
-
-    #ifdef ELOC_AI_ENABLED
-
-    if (inference_buffer_overrun == true) {
-        ESP_LOGW(TAG, "inference buffer overrun");
-    }
-
-    #endif  // ELOC_AI_ENABLED
-
-    // Throttled to one warning per second: with a broken I2S clock every read clips and
-    // the unthrottled warning floods the SD card log at >100 lines/s.
-    clip_accum += sound_clip_count;
-    if (sound_clip_count > 0) {
-        clip_reads++;
-    }
-    if (clip_accum > 0) {
-        // Same RTC time base as the rate meter in start_read_thread(), which seeds
-        // clip_log_last_us — mixing it with esp_timer here would compare two clocks that
-        // drift apart under DFS. Called once per buffer (~64 ms), so the cost is irrelevant.
-        int64_t now_us = static_cast<int64_t>(esp_rtc_get_time_us());
-        if ((now_us - clip_log_last_us) >= 1000000) {
-            ESP_LOGW(TAG, "Audio sample clips occurred %u times in %u reads (last %lld ms)",
-                     clip_accum, clip_reads, (now_us - clip_log_last_us) / 1000);
-            clip_accum = 0;
-            clip_reads = 0;
-            clip_log_last_us = now_us;
-        }
+    // Hand the counts to log_pending() (main loop). One short critical section per read.
+    if ((writer_overruns | writer_waits | inference_overruns | sound_clip_count) != 0) {
+        portENTER_CRITICAL(&pending_mux);
+        pending.wavOverruns += writer_overruns;
+        pending.writerWaits += writer_waits;
+        if (writer_wait_max_ms > pending.writerWaitMaxMs) pending.writerWaitMaxMs = writer_wait_max_ms;
+        pending.infOverruns += inference_overruns;
+        pending.clips += sound_clip_count;
+        if (sound_clip_count > 0) pending.clipReads++;
+        portEXIT_CRITICAL(&pending_mux);
     }
 
     // Automatic gain adjustment
@@ -504,6 +528,105 @@ int I2SMEMSSampler::read()
     return samples_read;
 }
 
+bool I2SMEMSSampler::wait_for_writer(uint32_t &waitedMs)
+{
+    // Written by the wav writer task while this one polls
+    volatile int *ready = &writer->buf_ready;
+    volatile bool *recording = &writer->wav_recording_in_progress;
+
+    const TickType_t start = xTaskGetTickCount();
+    bool notified = false;
+    bool done = true;
+
+    while ((*ready == 1) && *recording) {
+        /**
+         * The writer may be idle with this buffer still unsaved: a swap while it closes one file
+         * and opens the next is not notified (get_enable_wav_file_write() is false then), so it
+         * would sleep until the next swap. Notify it once it can take it. An extra notification
+         * is harmless, the writer re-checks buf_ready. Same guard as the notify in read(), plus
+         * "recording": the writer clears that before it deletes itself and cannot run between
+         * this check and the notify (same core, lower priority), so the handle is still valid.
+         */
+        if (!notified && writer->get_enable_wav_file_write() && (i2s_TaskHandler != NULL)) {
+            xTaskNotify(i2s_TaskHandler, (0), eNoAction);
+            notified = true;
+        }
+        if ((xTaskGetTickCount() - start) >= writer_wait_budget) {
+            done = false;
+            break;
+        }
+        vTaskDelay(1);
+    }
+    waitedMs = static_cast<uint32_t>((xTaskGetTickCount() - start) * portTICK_PERIOD_MS);
+    return done;
+}
+
+void I2SMEMSSampler::log_pending()
+{
+    PendingLog p;
+    portENTER_CRITICAL(&pending_mux);
+    p = pending;
+    pending = {};
+    portEXIT_CRITICAL(&pending_mux);
+
+    const int64_t now_us = static_cast<int64_t>(esp_rtc_get_time_us());
+    if (clip_log_last_us == 0) {
+        clip_log_last_us = now_us;
+    }
+
+    if (p.wavOverruns > 0) {
+        const uint32_t bufferMs = ((writer != nullptr) && (i2s_sampling_rate > 0)) ?
+            static_cast<uint32_t>((writer->buffer_size_in_samples * 1000) / i2s_sampling_rate) : 0;
+        ESP_LOGW(TAG, "wav buffer overrun: %u buffer(s), ~%u ms of audio lost", p.wavOverruns, p.wavOverruns * bufferMs);
+    }
+    if (p.writerWaits > 0) {
+        ESP_LOGI(TAG, "Waited for the wav writer (slow SD card write) %u time(s), longest %u ms",
+                 p.writerWaits, p.writerWaitMaxMs);
+    }
+    #ifdef ELOC_AI_ENABLED
+    if (p.infOverruns > 0) {
+        ESP_LOGW(TAG, "inference buffer overrun: %u buffer(s)", p.infOverruns);
+    }
+    #endif
+    if (p.readErrors > 0) {
+        ESP_LOGE(TAG, "Error in I2S read: %u time(s)", p.readErrors);
+    }
+    if (p.partialReads > 0) {
+        ESP_LOGW(TAG, "Partial I2S read: %u time(s)", p.partialReads);
+    }
+    if (p.allocFailures > 0) {
+        ESP_LOGE(TAG, "Could not allocate memory for samples: %u time(s)", p.allocFailures);
+    }
+
+    // Throttled to one warning per second: with a broken I2S clock every read clips. Same RTC
+    // time base as the rate meter, which DFS cannot skew.
+    clip_accum += p.clips;
+    clip_reads += p.clipReads;
+    if ((clip_accum > 0) && ((now_us - clip_log_last_us) >= 1000000)) {
+        ESP_LOGW(TAG, "Audio sample clips occurred %u times in %u reads (last %lld ms)",
+                 clip_accum, clip_reads, (now_us - clip_log_last_us) / 1000);
+        clip_accum = 0;
+        clip_reads = 0;
+        clip_log_last_us = now_us;
+    }
+
+    // Rate meter (start_read_thread). Several windows can pile up while the main loop is busy:
+    // report the worst one if any is out of tolerance, otherwise the newest.
+    if (p.rateWindows > 0) {
+        // Tolerate 5 %: the window boundaries are not sample-aligned
+        const uint32_t tolerance = i2s_sampling_rate / 20;
+        const bool low = p.rateMin < (i2s_sampling_rate - tolerance);
+        const bool high = p.rateMax > (i2s_sampling_rate + tolerance);
+        if (low || high) {
+            const uint32_t worst = low ? p.rateMin : p.rateMax;
+            ESP_LOGE(TAG, "I2S sample rate wrong: measured %u Hz, configured %u Hz (%.2fx) - audio is unusable",
+                     worst, i2s_sampling_rate, static_cast<float>(worst) / static_cast<float>(i2s_sampling_rate));
+        } else {
+            ESP_LOGI(TAG, "I2S measured sample rate: %u Hz (configured %u Hz)", p.rateLast, i2s_sampling_rate);
+        }
+    }
+}
+
 void I2SMEMSSampler::start_read_thread()
 {
     /**
@@ -538,14 +661,9 @@ void I2SMEMSSampler::start_read_thread()
      */
     bool first_window = true;
 
-    clip_log_last_us = window_start_us;
-
     while (enable_read) {
+        // A short read is counted as partialReads in read() and reported by log_pending()
         auto samples_read = this->read();
-
-        if (samples_read != i2s_samples_to_read) {
-            ESP_LOGW(TAG, "samples_read = %d, i2s_samples_to_read = %d", samples_read, i2s_samples_to_read);
-        }
 
         window_samples += samples_read;
         int64_t elapsed_us = static_cast<int64_t>(esp_rtc_get_time_us()) - window_start_us;
@@ -555,16 +673,18 @@ void I2SMEMSSampler::start_read_thread()
                 first_window = false;
             } else {
                 uint32_t measured = static_cast<uint32_t>((static_cast<int64_t>(window_samples) * 1000000LL) / elapsed_us);
-                // Tolerate 5 %: the window boundaries are not sample-aligned
-                uint32_t tolerance = i2s_sampling_rate / 20;
-
-                if ((measured > (i2s_sampling_rate + tolerance)) || (measured < (i2s_sampling_rate - tolerance))) {
-                    ESP_LOGE(TAG, "I2S sample rate wrong: measured %u Hz, configured %u Hz (%.2fx) - audio is unusable",
-                             measured, i2s_sampling_rate,
-                             static_cast<float>(measured) / static_cast<float>(i2s_sampling_rate));
+                // Judged and logged by log_pending(), from the main loop
+                portENTER_CRITICAL(&pending_mux);
+                if (pending.rateWindows == 0) {
+                    pending.rateMin = measured;
+                    pending.rateMax = measured;
                 } else {
-                    ESP_LOGI(TAG, "I2S measured sample rate: %u Hz (configured %u Hz)", measured, i2s_sampling_rate);
+                    if (measured < pending.rateMin) pending.rateMin = measured;
+                    if (measured > pending.rateMax) pending.rateMax = measured;
                 }
+                pending.rateLast = measured;
+                pending.rateWindows++;
+                portEXIT_CRITICAL(&pending_mux);
             }
 
             window_start_us += elapsed_us;
